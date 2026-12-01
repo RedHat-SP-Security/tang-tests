@@ -29,7 +29,7 @@
 . /usr/share/beakerlib/beakerlib.sh || exit 1
 
 PACKAGE="tang"
-PACKAGES="tang curl"
+PACKAGES="${PACKAGE} curl jq"
 
 # Remove keys.
 remove_keys() {
@@ -91,6 +91,12 @@ rlJournalStart
         rlRun "rlFileBackup --clean /var/db/tang/"
 
         rlRun "rlServiceStart tangd.socket"
+
+        # A tang that reports hybrid_recovery also generates an ML-KEM key.
+        # Detect it here so the ML-KEM phase below is simply not started on
+        # older builds.
+        . ../../TestHelpers/utils.sh
+        pqc_gate "http://localhost"
     rlPhaseEnd
 
     rlPhaseStartTest "Make sure the server will create new keys and they are named after their SHA-256 thumbprints"
@@ -118,6 +124,31 @@ rlJournalStart
         rlRun "check_adv '${adv}'" 0 "Validate advertisement"
         rlRun "check_keys /var/db/tang" 0 " Make sure keys are named after their SHA-256 thumbprints"
     rlPhaseEnd
+
+    if ${PQC_ENABLED}; then
+    rlPhaseStartTest "Make sure the ML-KEM key is named after its SHA-256 thumbprint"
+        rlRun "remove_keys /var/db/tang" 0 "Remove existing keys"
+        # Keep the shared ${adv} of the phases above untouched.
+        rlRun "kem_adv=\$(curl -sf localhost/adv)" 0 "Trigger the key generation"
+        rlRun "check_adv '${kem_adv}'" 0 "Validate advertisement"
+        kem_jwk=""
+        for _jwk in /var/db/tang/*.jwk; do
+            [ -e "${_jwk}" ] || continue
+            if [ "$(jose fmt -j "${_jwk}" -Og kty -u- 2>/dev/null)" = "AKP" ]; then
+                kem_jwk="${_jwk}"
+                break
+            fi
+        done
+        if [ -n "${kem_jwk}" ]; then
+            rlPass "The ML-KEM key file was generated"
+            rlRun "kemthp256=\$(jose jwk thp -a S256 -i '${kem_jwk}')" 0 "Calculate SHA-256 thumbprint of the ML-KEM key"
+            rlAssertEquals "Make sure the ML-KEM key name matches its SHA-256 thumbprint" "${kemthp256}.jwk" "$(basename "${kem_jwk}")"
+        else
+            rlFail "The ML-KEM key file was not generated"
+        fi
+        rlRun "check_keys /var/db/tang" 0 "Make sure all keys are named after their SHA-256 thumbprints"
+    rlPhaseEnd
+    fi
 
     rlPhaseStartTest "Make sure tang-show-keys uses SHA-256 thumbprints"
         # Remove any existing keys.

@@ -7,8 +7,10 @@ contact: Martin Zelený <mzeleny@redhat.com>
 component:
   - tang
 test: ./runtest.sh
-recommend:
+require:
   - tang
+  - curl
+  - jq
 duration: 10m
 enabled: true
 tag:
@@ -16,6 +18,7 @@ tag:
   - CI-Tier-1
   - Tier2
   - ImageMode
+  - pqc
 tier: '2'
 link:
   - verifies: https://bugzilla.redhat.com/show_bug.cgi?id=1956765
