@@ -9,12 +9,15 @@ recommend:
   - tang
   - http-parser
   - jose
+  - curl
+  - jq
 duration: 5m
 enabled: true
 tag:
   - CI-Tier-1
   - Tier1
   - ImageMode
+  - pqc
 tier: '1'
 adjust:
   - enabled: false
