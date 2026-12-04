@@ -11,6 +11,7 @@ test: ./runtest.sh
 recommend:
   - tang
   - curl
+  - jq
 duration: 24h
 enabled: true
 tag:
@@ -20,6 +21,7 @@ tag:
   - NoRHEL5
   - Tier1
   - ImageMode
+  - pqc
 tier: '1'
 extra-summary: /CoreOS/tang/Sanity/simple-tang-server-start
 extra-task: /CoreOS/tang/Sanity/simple-tang-server-start

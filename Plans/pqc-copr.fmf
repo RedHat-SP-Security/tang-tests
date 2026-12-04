@@ -1,0 +1,41 @@
+summary: PQC tang tests against the internal sarroutb COPR builds
+
+description: |
+    Enables the internal sarroutb PQC COPR repositories (tang, jose) and
+    runs the tests carrying PQC phases against those builds. The tang and
+    jose packages are upgraded explicitly: both are usually part of the
+    compose already, and the test require/recommend step would leave the
+    installed compose build in place instead of pulling the PQC one. The
+    guest must be able to reach copr.devel.redhat.com.
+
+prepare:
+  - name: Enable the internal PQC COPR repositories and install the builds
+    how: shell
+    script:
+      # The COPR repo files are per chroot: rhel-10.dev covers RHEL 10.x,
+      # Fedora has its own chroot per release.
+      - |
+        if . /etc/os-release && [ "${ID}" = "fedora" ]; then
+            chroot="fedora-${VERSION_ID}"
+        else
+            chroot="rhel-10.dev"
+        fi
+        for project in tang-pqc jose-pqc; do
+            curl -fsSLo "/etc/yum.repos.d/sarroutb-${project}.repo" \
+                "https://copr.devel.redhat.com/coprs/sarroutb/${project}/repo/${chroot}/sarroutb-${project}-${chroot}.repo"
+        done
+      # Upgrade rather than install only: the compose builds are usually
+      # present already, so a plain install would be a no-op and the PQC
+      # phases would skip. The install covers minimal images where the
+      # packages are missing altogether.
+      - dnf -y --refresh install tang jose
+      - dnf -y upgrade tang jose
+      - rpm -q tang jose
+
+discover:
+  - name: tang-pqc
+    how: fmf
+    filter: tag:pqc
+
+execute:
+  how: tmt
