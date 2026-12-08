@@ -6,7 +6,20 @@ description: |
     through /adv-kem, wraps the stored-key ciphertext, its ephemeral
     KEM public key and the ek_digest proof of knowledge in a transport
     JWE, and tang answers with the stored key encrypted under the
-    return-channel shared secret.
+    return-channel shared secret. The test verifies that the request
+    succeeds with HTTP 200, that the response JWE decrypts to exactly
+    the client-side encapsulation shared secret, and that the stored
+    secret is distinct from both transport-layer secrets.
+
+    This is a dedicated endpoint test, not an optional phase inside a
+    classic test: it fails rather than skips when the PQC stack is
+    missing, so a missing mandatory dependency is a failure (test
+    strategy: release-gate tests fail when a mandatory dependency is
+    absent). Run it against the PQC builds via the pqc-copr plan. The
+    wire format is the unmerged hybrid-v1 protocol (latchset/tang#165),
+    so the assertions are pending protocol freeze; the field-mutation
+    hardening is T2.5 coverage and lives in a dedicated test.
+contact: Adam Prikryl <aprikryl@redhat.com>
 component:
   - tang
 test: ./runtest.sh
@@ -19,10 +32,13 @@ duration: 10m
 enabled: true
 tag:
   - pqc
+  - hybrid
+  - pending-protocol
   - Tier2
 tier: '2'
 adjust:
   - enabled: false
     when: distro < rhel-10.4 or distro < fedora-46
+    because: the hybrid PQC stack (ML-KEM-enabled tang and jose) is available from RHEL 10.4 and Fedora 46; below that /rec-kem does not exist
     continue: false
 id: 5302372d-c341-475f-b115-3a35868f851c
