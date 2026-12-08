@@ -1,0 +1,53 @@
+summary: Security hardening and oracle protection of the /rec-kem endpoint
+description: |
+    Verify the security measures of the ML-KEM recovery endpoint
+    /rec-kem/<thumbprint> on a PQC-capable tang (test strategy T2.5),
+    driving the endpoint directly as an unauthenticated client.
+
+    The phases cover the implemented hybrid-v1 protections: ek_digest
+    proof-of-knowledge (wrong and wrongly-sized digests), JWE algorithm
+    pinning (non-dir alg, non-A256GCM enc, compression), protocol
+    parameter pinning (kem_ver, msg_dir, kem_kid, crit, suite,
+    ECMR kid), key type enforcement (non-KEM thumbprints in the URL,
+    public-only and corrupt server keys, wrong client key types in the
+    payload), missing and malformed request fields (table-driven), and
+    integrity failures (tampered JWE, garbage transport ciphertext,
+    oversized protected header). A final phase verifies the acceptance
+    criterion that all same-class error responses are byte-identical,
+    so the endpoint exposes no validity oracle for correctly sized
+    ciphertexts.
+
+    Two strategy phases are deliberately not asserted because the
+    hybrid-v1 protocol does not implement them yet: nonce replay
+    protection (no nonce field exists) and request rate-limiting.
+    Per the strategy, their assertions stay deferred until the protocol
+    or product policy approves them; constant-time comparison of
+    ek_digest is likewise a code-level property that a functional test
+    cannot establish.
+
+    Like rec-kem-basic, this is a dedicated endpoint test: it fails
+    rather than skips when the PQC stack is missing (test strategy:
+    release-gate tests fail when a mandatory dependency is absent).
+    Run it against the PQC builds via the pqc-copr plan.
+component:
+  - tang
+test: ./runtest.sh
+require:
+  - tang
+  - curl
+  - jose
+  - jq
+duration: 15m
+enabled: true
+tag:
+  - pqc
+  - hybrid
+  - pending-protocol
+  - oracle-protection
+tier: '2'
+adjust:
+  - enabled: false
+    when: distro < rhel-10.4 or distro < fedora-46
+    because: the hybrid PQC stack (ML-KEM-enabled tang and jose) is available from RHEL 10.4 and Fedora 46; below that /rec-kem does not exist
+    continue: false
+id: 409fc76f-4efd-4580-a5bb-80d07066938c
