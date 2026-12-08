@@ -29,7 +29,7 @@
 . /usr/share/beakerlib/beakerlib.sh || exit 1
 
 PACKAGE="tang"
-PACKAGES="${PACKAGE} curl"
+PACKAGES="${PACKAGE} curl jq"
 TANG="tangd.socket"
 
 rlJournalStart
@@ -45,6 +45,12 @@ rlJournalStart
         rlRun "rlFileBackup --clean /var/db/tang/"
         rlRun "rm -f /var/db/tang/*.jwk"
         rlRun "rm -f /var/db/tang/.*.jwk"
+
+        # A tang that reports hybrid_recovery supports the PQC endpoints;
+        # the ML-KEM phase below only runs when this is true, so it does
+        # not show up as a passing-but-empty phase on older builds.
+        . ../../TestHelpers/utils.sh
+        pqc_gate "http://localhost"
     rlPhaseEnd
 
     rlPhaseStartTest "Check for active socket"
@@ -78,6 +84,31 @@ rlJournalStart
         rlAssertGrep '"signature":' $rlRun_LOG
         rm -f $rlRun_LOG
     rlPhaseEnd
+
+    if ${PQC_ENABLED}; then
+    rlPhaseStartTest "Verify ML-KEM key generation and advertisement (PQC)"
+        # The key store is only (re)generated when it is empty, so start
+        # from a clean database to get a key set from the running tang.
+        rlRun "rm -f /var/db/tang/*.jwk /var/db/tang/.*.jwk" 0 "Remove existing keys"
+        rlRun "curl -fsS http://localhost/adv -o /dev/null" 0 "Trigger the tang key generation"
+
+        # The AKP key is advertised through /adv-kem, never in the
+        # classic /adv.
+        rlRun -s "curl -fsS 'http://localhost/adv-kem?alg=ML-KEM-768'" 0 "Fetch the KEM advertisement"
+        rlRun "jose fmt -j- -Og payload -Su- < $rlRun_LOG | jose b64 dec -i- > adv-kem-payload.json" 0 "Decode the KEM advertisement payload"
+        rlRun "jq -e 'any(.keys[]?; .kty == \"AKP\" and .alg == \"ML-KEM-768\")' adv-kem-payload.json" 0 "The ML-KEM-768 AKP key is generated and advertised"
+        rm -f $rlRun_LOG adv-kem-payload.json
+
+        # Legacy ECMR selection is unaffected by the AKP presence: the
+        # classic advertisement still carries the ES512 signing key and
+        # the ECMR exchange key, and no AKP key leaks into it.
+        rlRun -s "curl -fsS 'http://localhost/adv'" 0 "Fetch the classic advertisement"
+        rlRun "jose fmt -j- -Og payload -Su- < $rlRun_LOG | jose b64 dec -i- > adv-payload.json" 0 "Decode the classic advertisement payload"
+        rlRun "jq -e 'any(.keys[]?; .alg == \"ES512\") and any(.keys[]?; .alg == \"ECMR\")' adv-payload.json" 0 "Legacy signing and ECMR keys are still advertised"
+        rlRun "jq -e 'any(.keys[]?; .kty == \"AKP\") | not' adv-payload.json" 0 "No AKP key leaks into the classic advertisement"
+        rm -f $rlRun_LOG adv-payload.json
+    rlPhaseEnd
+    fi
 
     [[ -z "${IN_PLACE_UPGRADE}" ]] && {
       rlPhaseStartCleanup
