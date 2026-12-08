@@ -66,12 +66,29 @@ CASE_N=0
 BODIES_400=()
 BODIES_403=()
 
-# Fail-closed exit for the Setup gates: restore the service state and
+# Fail-closed exit for the Setup gates: restore the service state,
+# remove the temporary directory (rlDie skips the Cleanup phase) and
 # abort. The gates run before any key-store modification, so no file
-# restore is needed on this path and rlDie skipping the Cleanup phase
-# cannot leak a modified key store.
+# restore is needed on this path.
 gate_die() {
     rlServiceRestore tangd.socket
+    if [ -n "${TmpDir:-}" ]; then
+        cd /
+        rm -rf "${TmpDir}"
+    fi
+    rlDie "$1"
+}
+
+# Abort the test from any point after the Setup backup was taken:
+# rlDie skips the Cleanup phase, so the service, the key store and the
+# temporary directory must be restored here.
+abort_test() {
+    rlServiceRestore tangd.socket
+    rlFileRestore
+    if [ -n "${TmpDir:-}" ]; then
+        cd /
+        rm -rf "${TmpDir}"
+    fi
     rlDie "$1"
 }
 
@@ -100,7 +117,11 @@ post_expect() {
 # not derive still yields the pinned rejection.
 wrap_payload() {
     local payload="$1" hdr="$2" out="$3" key="${4:-clevis-transport-key.jwk}"
-    jose jwe enc -i "${hdr}" -I "${payload}" -k "${key}" -c > "${out}.blob"
+    if ! jose jwe enc -i "${hdr}" -I "${payload}" -k "${key}" -c > "${out}.blob"; then
+        # A failed build must not silently become a passing 400 for a
+        # malformed envelope: the mutation was never exercised.
+        abort_test "jose jwe enc failed while building ${out}: the mutated request was not built"
+    fi
     printf '{"clevis_encrypted_blob":"%s","clevis_transport_ct":"%s"}' \
         "$(cat "${out}.blob")" "${clevis_transport_ct}" > "${out}"
 }
@@ -133,8 +154,10 @@ rlJournalStart
         # #184); the baseline construction below depends on both.
         rlRun "jose jwk gen -i '{\"alg\":\"${KEM_ALG}\"}' -o jose-probe-priv.jwk" 0 "jose generates ${KEM_ALG} keys" \
             || gate_die "jose does not provide ${KEM_ALG}; run this test via the pqc-copr plan against the PQC builds"
-        rlRun "jose jwk pub -i jose-probe-priv.jwk -o jose-probe-pub.jwk" 0 "jose extracts the public part of a KEM key"
-        rlRun "jose jwk encap -i jose-probe-pub.jwk > probe-encap.json" 0 "jose jwk encap is available"
+        rlRun "jose jwk pub -i jose-probe-priv.jwk -o jose-probe-pub.jwk" 0 "jose extracts the public part of a KEM key" \
+            || gate_die "jose cannot extract the public part of a KEM key"
+        rlRun "jose jwk encap -i jose-probe-pub.jwk > probe-encap.json" 0 "jose jwk encap is available" \
+            || gate_die "jose jwk encap is unavailable; run this test via the pqc-copr plan against the PQC builds"
 
         # Only now, with every prerequisite met, back up and regenerate
         # the key store: tang only (re)generates its key set when the
@@ -350,11 +373,18 @@ rlJournalStart
         rlRun "jq -n --arg blob \"\$(cat baseline-blob.txt)\" --arg ct \"\$random_ct\" '{clevis_encrypted_blob: \$blob, clevis_transport_ct: \$ct}' > req-randomct.json" 0 "Build a request with a random correctly-sized ciphertext"
         post_expect req-randomct.json "${kem_kid}" 400 "Random correctly-sized transport ciphertext rejected"
 
-        # A tampered transport JWE: one flipped character in the tag.
+        # A tampered transport JWE: flip the first character of the tag
+        # (the fifth compact part). Unlike the final character, whose
+        # low bits are non-significant base64 padding (jose even
+        # rejects non-canonical ones), the first character encodes six
+        # significant tag bits, so the mutation always changes the
+        # authenticated tag and the rejection comes from the GCM
+        # verification, not from an encoding quirk.
         rlRun "baseline_blob=\$(cat baseline-blob.txt)" 0 "Load the baseline transport JWE"
-        rlRun "last=\${baseline_blob: -1}" 0 "Inspect its last character"
-        repl="A"; [ "${last}" = "A" ] && repl="B"
-        rlRun "jq -n --arg blob \"\${baseline_blob%?}${repl}\" --arg ct \"\$clevis_transport_ct\" '{clevis_encrypted_blob: \$blob, clevis_transport_ct: \$ct}' > req-tampered.json" 0 "Build a request with a tampered transport JWE"
+        rlRun "IFS=. read -r t_prot t_ekey t_iv t_ct t_tag <<< \"\$baseline_blob\"" 0 "Split the baseline transport JWE"
+        t_repl="X"
+        [ "${t_tag:0:1}" = "X" ] && t_repl="Y"
+        rlRun "jq -n --arg blob \"\${t_prot}.\${t_ekey}.\${t_iv}.\${t_ct}.\${t_repl}\${t_tag#?}\" --arg ct \"\$clevis_transport_ct\" '{clevis_encrypted_blob: \$blob, clevis_transport_ct: \$ct}' > req-tampered.json" 0 "Build a request with a tampered transport JWE"
         post_expect req-tampered.json "${kem_kid}" 400 "Tampered transport JWE rejected"
 
         # An oversized protected header must be rejected before any
