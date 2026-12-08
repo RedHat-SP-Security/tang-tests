@@ -42,12 +42,16 @@ KEM_VERSION="hybrid-v1"
 DIR_REQUEST="clevis-to-tang"
 DIR_RESPONSE="tang-to-clevis"
 
-# Fail-closed exit for the Setup gates: restore the service state and
-# abort. The gates run before any key-store modification, so no file
-# restore is needed on this path and rlDie skipping the Cleanup phase
-# cannot leak a modified key store.
+# Fail-closed exit for the Setup gates: restore the service state,
+# remove the temporary directory (rlDie skips the Cleanup phase, and
+# it holds the probe private key) and abort. The gates run before any
+# key-store modification, so no file restore is needed on this path.
 gate_die() {
     rlServiceRestore tangd.socket
+    if [ -n "${TmpDir:-}" ]; then
+        cd /
+        rm -rf "${TmpDir}"
+    fi
     rlDie "$1"
 }
 
@@ -78,11 +82,15 @@ rlJournalStart
         # jose-side failure cannot be misread as a tang failure below.
         rlRun "jose jwk gen -i '{\"alg\":\"${KEM_ALG}\"}' -o jose-probe-priv.jwk" 0 "jose generates ${KEM_ALG} keys" \
             || gate_die "jose does not provide ${KEM_ALG}; run this test via the pqc-copr plan against the PQC builds"
-        rlRun "jose jwk pub -i jose-probe-priv.jwk -o jose-probe-pub.jwk" 0 "jose extracts the public part of a KEM key"
-        rlRun "jose jwk encap -i jose-probe-pub.jwk > probe-encap.json" 0 "jose jwk encap is available"
-        rlRun "jose jwk decap -i jose-probe-priv.jwk -c \"\$(jq -r .ct probe-encap.json)\" > probe-decap.json" 0 "jose jwk decap is available"
+        rlRun "jose jwk pub -i jose-probe-priv.jwk -o jose-probe-pub.jwk" 0 "jose extracts the public part of a KEM key" \
+            || gate_die "jose cannot extract the public part of a KEM key"
+        rlRun "jose jwk encap -i jose-probe-pub.jwk > probe-encap.json" 0 "jose jwk encap is available" \
+            || gate_die "jose jwk encap is unavailable; run this test via the pqc-copr plan against the PQC builds"
+        rlRun "jose jwk decap -i jose-probe-priv.jwk -c \"\$(jq -r .ct probe-encap.json)\" > probe-decap.json" 0 "jose jwk decap is available" \
+            || gate_die "jose jwk decap is unavailable; run this test via the pqc-copr plan against the PQC builds"
         rlAssertEquals "jose encap/decap round trip agrees on the shared secret" \
-            "$(jq -r .ss.k probe-encap.json)" "$(jq -r .k probe-decap.json)"
+            "$(jq -r .ss.k probe-encap.json)" "$(jq -r .k probe-decap.json)" \
+            || gate_die "the jose encap/decap round trip disagrees on the shared secret"
 
         # Only now, with every prerequisite met, back up and regenerate
         # the key store: tang only (re)generates its key set when the
