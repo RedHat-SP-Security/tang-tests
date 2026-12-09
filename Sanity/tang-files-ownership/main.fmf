@@ -7,7 +7,6 @@ test: ./runtest.sh
 framework: beakerlib
 require:
   - tang
-  - http-parser
   - jose
   - curl
   - jq
