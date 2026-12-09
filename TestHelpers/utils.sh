@@ -19,7 +19,7 @@ pqc_gate() {
     local tang_url="$1"
 
     PQC_ENABLED=false
-    VERSION_HTTP="$(curl -sS -o version.json -w '%{http_code}' "${tang_url}/version" 2>/dev/null || echo 000)"
+    VERSION_HTTP="$(curl -sS --max-time 30 -o version.json -w '%{http_code}' "${tang_url}/version" 2>/dev/null || echo 000)"
 
     if [ "${VERSION_HTTP}" = "200" ]; then
         if jq -e '.features.hybrid_recovery == true' version.json >/dev/null 2>&1; then
@@ -36,4 +36,74 @@ pqc_gate() {
 
     ${PQC_ENABLED} || rlLogInfo "tang does not report hybrid_recovery: the PQC phase will not run"
     ${PQC_ENABLED}
+}
+
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+# Shared client scaffolding for the hybrid /rec-kem tests
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+# Constants of the hybrid-v1 wire format implemented by the PQC tang
+# (latchset/tang#165, src/pqc.h). They are asserted, not discovered: if
+# the protocol moves to a new version, the rec-kem tests must be
+# updated with it rather than silently pass against a changed protocol.
+KEM_ALG="ML-KEM-768"
+SUITE="ECMR+${KEM_ALG}"
+KEM_VERSION="hybrid-v1"
+DIR_REQUEST="clevis-to-tang"
+DIR_RESPONSE="tang-to-clevis"
+
+# Fetch both advertisements from the running tang, verify the KEM
+# advertisement signature and extract the recovery keys. Sets the
+# kem_kid, exc_kid and sig_thp globals and writes adv-kem.jws,
+# adv-kem-payload.json, kem.pub.jwk, adv.jws, adv-payload.json,
+# sig.pub.jwk and exc.pub.jwk into the current directory. Meant to run
+# after a Setup phase cleared and re-triggered the key store.
+rec_kem_identify_keys() {
+    rlRun "curl -fsS --max-time 30 \"http://localhost/adv-kem?alg=${KEM_ALG}\" -o adv-kem.jws" 0 "Fetch the KEM advertisement"
+    rlRun "jose fmt -j- -Og payload -Su- < adv-kem.jws | jose b64 dec -i- > adv-kem-payload.json" 0 "Decode the KEM advertisement payload"
+    rlRun "jq -e '[.keys[]? | select(.kty == \"AKP\" and .alg == \"${KEM_ALG}\")] | length == 1' adv-kem-payload.json" 0 "Exactly one ${KEM_ALG} AKP key is advertised"
+    rlRun "jq -c '[.keys[]? | select(.kty == \"AKP\" and .alg == \"${KEM_ALG}\")][0]' adv-kem-payload.json > kem.pub.jwk" 0 "Extract the advertised ML-KEM public key"
+
+    rlRun "curl -fsS --max-time 30 http://localhost/adv -o adv.jws" 0 "Fetch the classic advertisement"
+    rlRun "jose fmt -j- -Og payload -Su- < adv.jws | jose b64 dec -i- > adv-payload.json" 0 "Decode the classic advertisement payload"
+    rlRun "jq -c '[.keys[]? | select(.alg == \"ES512\")][0]' adv-payload.json > sig.pub.jwk" 0 "Extract the advertised signing key"
+    rlRun "jq -c '[.keys[]? | select(.alg == \"ECMR\")][0]' adv-payload.json > exc.pub.jwk" 0 "Extract the advertised ECMR exchange key"
+
+    rlRun "jose jws ver -i adv-kem.jws -k sig.pub.jwk" 0 "The KEM advertisement is signed by the advertised signing key"
+
+    rlRun "kem_kid=\$(jose jwk thp -i kem.pub.jwk -a S256)" 0 "Calculate the KEM key thumbprint"
+    rlRun "exc_kid=\$(jose jwk thp -i exc.pub.jwk)" 0 "Calculate the ECMR key thumbprint"
+    rlRun "sig_thp=\$(jose jwk thp -i sig.pub.jwk)" 0 "Calculate the signing key thumbprint"
+}
+
+# Build the baseline (valid) recovery request every /rec-kem test
+# starts from: the stored binding with its ek_digest proof of
+# knowledge, the client ephemeral KEM keypair and the forward transport
+# channel, wrapped in a dir+A256GCM transport JWE carrying the
+# hybrid-v1 extension parameters. Sets the clevis_transport_ct,
+# ek_digest and req_hdr globals and writes req-valid.json (the POST
+# body), req-valid.json.blob (the transport JWE), baseline-hdr.json
+# (the protected header, for mutation-based tests), enc_key.jwk,
+# clevis-transport-key.jwk and intermediate files into the current
+# directory. Returns 1 when the transport JWE cannot be built, so the
+# caller decides how to abort.
+rec_kem_build_baseline() {
+    rlRun "jose jwk encap -i kem.pub.jwk > stored-encap.json" 0 "Encapsulate the stored binding"
+    rlRun "jq -c .ss stored-encap.json > enc_key.jwk" 0 "Capture the stored shared secret"
+    clevis_kem_ct="$(jq -r .ct stored-encap.json)"
+    rlRun "ek_digest=\$(jose jwk thp -i enc_key.jwk -a S256)" 0 "Calculate the stored-secret digest"
+
+    rlRun "jose jwk gen -i '{\"alg\":\"${KEM_ALG}\"}' -o clevis-kem-priv.jwk" 0 "Generate the client ephemeral KEM keypair"
+    rlRun "jose jwk pub -i clevis-kem-priv.jwk -o clevis-kem-pub.jwk" 0 "Extract the client ephemeral public key"
+    rlRun "jose jwk encap -i kem.pub.jwk > fwd-encap.json" 0 "Encapsulate the forward transport channel"
+    clevis_transport_ct="$(jq -r .ct fwd-encap.json)"
+    rlRun "jq -c .ss fwd-encap.json > clevis-transport-key.jwk" 0 "Capture the forward transport secret"
+
+    rlRun "jq -n --arg ct \"\$clevis_kem_ct\" --slurpfile pub clevis-kem-pub.jwk --arg dg \"\$ek_digest\" '{clevis_kem_ct: \$ct, clevis_kem_pub: \$pub[0], ek_digest: \$dg}' > inner-payload.json" 0 "Assemble the inner payload"
+    req_hdr="$(printf '{"protected":{"alg":"dir","enc":"A256GCM","crit":["kem_ver","suite","kem_kid","msg_dir"],"kem_ver":"%s","suite":"%s","kid":"%s","kem_kid":"%s","msg_dir":"%s"}}' \
+        "$KEM_VERSION" "$SUITE" "$exc_kid" "$kem_kid" "$DIR_REQUEST")"
+    printf '%s' "${req_hdr}" > baseline-hdr.json
+    rlRun "jose jwe enc -i \"\$req_hdr\" -I inner-payload.json -k clevis-transport-key.jwk -c > req-valid.json.blob" 0 "Wrap the inner payload in the transport JWE" \
+        || return 1
+    rlRun "printf '{\"clevis_encrypted_blob\":\"%s\",\"clevis_transport_ct\":\"%s\"}' \"\$(cat req-valid.json.blob)\" \"\$clevis_transport_ct\" > req-valid.json" 0 "Assemble the baseline request body"
 }

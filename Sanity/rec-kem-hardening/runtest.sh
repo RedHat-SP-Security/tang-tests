@@ -26,23 +26,10 @@
 #
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-# Implements test strategy scenario T2.5 (/rec-kem security hardening
-# and oracle protection) against the hybrid-v1 wire format implemented
-# by the PQC tang (latchset/tang#165) and the jose KEM CLI
-# (latchset/jose#184).
-#
-# Strategy phases deliberately NOT asserted here, because hybrid-v1
-# does not implement them and the strategy defers their assertions
-# until the protocol or product policy approves them:
-#   - nonce replay protection: the request schema carries no nonce
-#   - request rate-limiting: no throttling exists in the endpoint
-#   - constant-time ek_digest comparison: a code-level property
-#     (CRYPTO_memcmp) that a functional test cannot establish
-#
-# The client scaffolding (gates, advertisement handling, baseline
-# request construction) intentionally mirrors Sanity/rec-kem-basic;
-# once both tests land, the shared parts should be factored into a
-# common helper.
+# Not covered because the hybrid-v1 protocol does not implement them:
+# nonce replay protection (no nonce field exists) and request
+# rate-limiting. Constant-time ek_digest comparison is a code-level
+# property a functional test cannot establish.
 
 # Include Beaker environment
 . /usr/share/beakerlib/beakerlib.sh || exit 1
@@ -50,34 +37,11 @@
 PACKAGE="tang"
 PACKAGES="${PACKAGE} curl jose jq"
 
-# Constants of the hybrid-v1 wire format (latchset/tang PQC branch,
-# src/pqc.h). They are asserted, not discovered: if the protocol moves
-# to a new version, this test must be updated with it rather than
-# silently pass against a changed protocol.
-KEM_ALG="ML-KEM-768"
-SUITE="ECMR+${KEM_ALG}"
-KEM_VERSION="hybrid-v1"
-DIR_REQUEST="clevis-to-tang"
-DIR_RESPONSE="tang-to-clevis"
-
 # Response bodies of the error cases, per status class, for the
 # fixed-shape verification in the last phase.
 CASE_N=0
 BODIES_400=()
 BODIES_403=()
-
-# Fail-closed exit for the Setup gates: restore the service state,
-# remove the temporary directory (rlDie skips the Cleanup phase) and
-# abort. The gates run before any key-store modification, so no file
-# restore is needed on this path.
-gate_die() {
-    rlServiceRestore tangd.socket
-    if [ -n "${TmpDir:-}" ]; then
-        cd /
-        rm -rf "${TmpDir}"
-    fi
-    rlDie "$1"
-}
 
 # Abort the test from any point after the Setup backup was taken:
 # rlDie skips the Cleanup phase, so the service, the key store and the
@@ -97,7 +61,7 @@ abort_test() {
 # same-class errors are byte-identical.
 post_expect() {
     local body="$1" kid="$2" want="$3" label="$4" code
-    code="$(curl -sS -o "case-${CASE_N}.body" -w '%{http_code}' -X POST \
+    code="$(curl -sS --max-time 30 -o "case-${CASE_N}.body" -w '%{http_code}' -X POST \
         -H 'Content-Type: application/json' --data-binary "@${body}" \
         "http://localhost/rec-kem/${kid}" 2>/dev/null || echo 000)"
     rlAssertEquals "${label} -> HTTP ${want}" "${code}" "${want}"
@@ -129,78 +93,28 @@ wrap_payload() {
 rlJournalStart
     rlPhaseStartSetup
         rlAssertRpm --all || rlDie "cannot continue"
+        . ../../TestHelpers/utils.sh
         rlRun "TmpDir=\$(mktemp -d)" 0 "Creating tmp directory"
         rlRun "pushd $TmpDir"
 
         rlRun "rlServiceStart tangd.socket"
 
-        # This is a dedicated PQC endpoint test, not an optional phase
-        # inside a classic test, so the PQC prerequisites are mandatory:
-        # their absence is a failure, not a skip (per the test strategy,
-        # release-gate tests fail when a mandatory dependency is absent).
-        # Run this test against the PQC builds via the pqc-copr plan.
-        # The gates run before any key-store modification, so the
-        # fail-closed exit leaves the system untouched.
-        VERSION_HTTP="$(curl -sS -o version.json -w '%{http_code}' http://localhost/version 2>/dev/null)" || VERSION_HTTP="000"
-        if [ "${VERSION_HTTP}" != "200" ]; then
-            gate_die "tang /version returned HTTP ${VERSION_HTTP}: expected 200 from a PQC-capable tang; run this test via the pqc-copr plan against the PQC builds"
-        fi
-        if ! jq -e '.features.hybrid_recovery == true' version.json >/dev/null 2>&1; then
-            gate_die "tang does not report features.hybrid_recovery=true in /version (body: $(cat version.json))"
-        fi
-        rm -f version.json
-
-        # jose must provide the ML-KEM API and the encap CLI (jose PR
-        # #184); the baseline construction below depends on both.
-        rlRun "jose jwk gen -i '{\"alg\":\"${KEM_ALG}\"}' -o jose-probe-priv.jwk" 0 "jose generates ${KEM_ALG} keys" \
-            || gate_die "jose does not provide ${KEM_ALG}; run this test via the pqc-copr plan against the PQC builds"
-        rlRun "jose jwk pub -i jose-probe-priv.jwk -o jose-probe-pub.jwk" 0 "jose extracts the public part of a KEM key" \
-            || gate_die "jose cannot extract the public part of a KEM key"
-        rlRun "jose jwk encap -i jose-probe-pub.jwk > probe-encap.json" 0 "jose jwk encap is available" \
-            || gate_die "jose jwk encap is unavailable; run this test via the pqc-copr plan against the PQC builds"
-
-        # Only now, with every prerequisite met, back up and regenerate
-        # the key store: tang only (re)generates its key set when the
-        # store is empty, and the test needs a full key set -- including
-        # the ML-KEM keys -- generated by the tang under test. Abort
-        # before deleting anything if the backup cannot be taken.
+        # Back up the existing keys and empty the store: tang only
+        # (re)generates its key set when the store is empty, and the
+        # test needs a key set -- including the ML-KEM keys -- generated
+        # by the tang under test. Abort before deleting anything if the
+        # backup cannot be taken.
         rlRun "rlFileBackup --clean /var/db/tang/" 0 "Back up the existing tang keys" \
-            || gate_die "could not back up /var/db/tang; refusing to touch the key store"
+            || rlDie "could not back up /var/db/tang; refusing to touch the key store"
         rlRun "rm -f /var/db/tang/*.jwk /var/db/tang/.*.jwk" 0 "Remove existing keys"
-        rlRun "curl -fsS http://localhost/adv -o /dev/null" 0 "Trigger the tang key generation"
+        rlRun "curl -fsS --max-time 30 http://localhost/adv -o /dev/null" 0 "Trigger the tang key generation"
 
-        # Discover the recovery keys through the advertisements.
-        rlRun "curl -fsS \"http://localhost/adv-kem?alg=${KEM_ALG}\" -o adv-kem.jws" 0 "Fetch the KEM advertisement"
-        rlRun "jose fmt -j- -Og payload -Su- < adv-kem.jws | jose b64 dec -i- > adv-kem-payload.json" 0 "Decode the KEM advertisement payload"
-        rlRun "jq -e '[.keys[]? | select(.kty == \"AKP\" and .alg == \"${KEM_ALG}\")] | length == 1' adv-kem-payload.json" 0 "Exactly one ${KEM_ALG} AKP key is advertised"
-        rlRun "jq -c '[.keys[]? | select(.kty == \"AKP\" and .alg == \"${KEM_ALG}\")][0]' adv-kem-payload.json > kem.pub.jwk" 0 "Extract the advertised ML-KEM public key"
-
-        rlRun "curl -fsS http://localhost/adv -o adv.jws" 0 "Fetch the classic advertisement"
-        rlRun "jose fmt -j- -Og payload -Su- < adv.jws | jose b64 dec -i- > adv-payload.json" 0 "Decode the classic advertisement payload"
-        rlRun "jq -c '[.keys[]? | select(.alg == \"ES512\")][0]' adv-payload.json > sig.pub.jwk" 0 "Extract the advertised signing key"
-        rlRun "jq -c '[.keys[]? | select(.alg == \"ECMR\")][0]' adv-payload.json > exc.pub.jwk" 0 "Extract the advertised ECMR exchange key"
-
-        rlRun "kem_kid=\$(jose jwk thp -i kem.pub.jwk -a S256)" 0 "Calculate the KEM key thumbprint"
-        rlRun "exc_kid=\$(jose jwk thp -i exc.pub.jwk)" 0 "Calculate the ECMR key thumbprint"
-        rlRun "sig_thp=\$(jose jwk thp -i sig.pub.jwk)" 0 "Calculate the signing key thumbprint"
-
-        # Build the baseline (valid) request every mutation starts from.
-        rlRun "jose jwk encap -i kem.pub.jwk > stored-encap.json" 0 "Encapsulate the stored binding"
-        rlRun "jq -c .ss stored-encap.json > enc_key.jwk" 0 "Capture the stored shared secret"
-        clevis_kem_ct="$(jq -r .ct stored-encap.json)"
-        rlRun "ek_digest=\$(jose jwk thp -i enc_key.jwk -a S256)" 0 "Calculate the stored-secret digest"
-
-        rlRun "jose jwk gen -i '{\"alg\":\"${KEM_ALG}\"}' -o clevis-kem-priv.jwk" 0 "Generate the client ephemeral KEM keypair"
-        rlRun "jose jwk pub -i clevis-kem-priv.jwk -o clevis-kem-pub.jwk" 0 "Extract the client ephemeral public key"
-        rlRun "jose jwk encap -i kem.pub.jwk > fwd-encap.json" 0 "Encapsulate the forward transport channel"
-        clevis_transport_ct="$(jq -r .ct fwd-encap.json)"
-        rlRun "jq -c .ss fwd-encap.json > clevis-transport-key.jwk" 0 "Capture the forward transport secret"
-
-        rlRun "jq -n --arg ct \"\$clevis_kem_ct\" --slurpfile pub clevis-kem-pub.jwk --arg dg \"\$ek_digest\" '{clevis_kem_ct: \$ct, clevis_kem_pub: \$pub[0], ek_digest: \$dg}' > inner-payload.json" 0 "Assemble the inner payload"
-        rlRun "jq -n --arg kv \"\$KEM_VERSION\" --arg suite \"\$SUITE\" --arg kid \"\$exc_kid\" --arg kk \"\$kem_kid\" --arg md \"\$DIR_REQUEST\" \
-            '{protected: {alg: \"dir\", enc: \"A256GCM\", crit: [\"kem_ver\", \"suite\", \"kem_kid\", \"msg_dir\"], kem_ver: \$kv, suite: \$suite, kid: \$kid, kem_kid: \$kk, msg_dir: \$md}}' > baseline-hdr.json" 0 "Assemble the baseline protected header"
-        wrap_payload inner-payload.json baseline-hdr.json req-valid.json
-        rlRun "cp req-valid.json.blob baseline-blob.txt" 0 "Keep the baseline transport JWE"
+        # Discover the recovery keys and build the baseline (valid)
+        # request every mutation starts from; the shared helpers live
+        # in TestHelpers/utils.sh.
+        rec_kem_identify_keys
+        rec_kem_build_baseline \
+            || abort_test "could not build the baseline recovery request"
     rlPhaseEnd
 
     rlPhaseStartTest "Baseline: the valid request is accepted"
@@ -359,7 +273,7 @@ rlJournalStart
         post_expect req-nodg.json "${kem_kid}" 400 "Payload without ek_digest rejected"
 
         # A garbage transport ciphertext that no KEM could produce.
-        rlRun "jq -n --arg blob \"\$(cat baseline-blob.txt)\" --arg ct AAAA '{clevis_encrypted_blob: \$blob, clevis_transport_ct: \$ct}' > req-garbagect.json" 0 "Build a request with a garbage transport ciphertext"
+        rlRun "jq -n --arg blob \"\$(cat req-valid.json.blob)\" --arg ct AAAA '{clevis_encrypted_blob: \$blob, clevis_transport_ct: \$ct}' > req-garbagect.json" 0 "Build a request with a garbage transport ciphertext"
         post_expect req-garbagect.json "${kem_kid}" 400 "Garbage transport ciphertext rejected"
 
         # A random ciphertext of exactly the ML-KEM-768 size: the
@@ -370,7 +284,7 @@ rlJournalStart
         # Command substitution strips the b64 encoder's trailing
         # newline so the ciphertext keeps its exact size.
         rlRun "random_ct=\$(head -c 1088 /dev/urandom | jose b64 enc -I-)" 0 "Generate a random correctly-sized ciphertext"
-        rlRun "jq -n --arg blob \"\$(cat baseline-blob.txt)\" --arg ct \"\$random_ct\" '{clevis_encrypted_blob: \$blob, clevis_transport_ct: \$ct}' > req-randomct.json" 0 "Build a request with a random correctly-sized ciphertext"
+        rlRun "jq -n --arg blob \"\$(cat req-valid.json.blob)\" --arg ct \"\$random_ct\" '{clevis_encrypted_blob: \$blob, clevis_transport_ct: \$ct}' > req-randomct.json" 0 "Build a request with a random correctly-sized ciphertext"
         post_expect req-randomct.json "${kem_kid}" 400 "Random correctly-sized transport ciphertext rejected"
 
         # A tampered transport JWE: flip the first character of the tag
@@ -380,7 +294,7 @@ rlJournalStart
         # significant tag bits, so the mutation always changes the
         # authenticated tag and the rejection comes from the GCM
         # verification, not from an encoding quirk.
-        rlRun "baseline_blob=\$(cat baseline-blob.txt)" 0 "Load the baseline transport JWE"
+        rlRun "baseline_blob=\$(cat req-valid.json.blob)" 0 "Load the baseline transport JWE"
         rlRun "IFS=. read -r t_prot t_ekey t_iv t_ct t_tag <<< \"\$baseline_blob\"" 0 "Split the baseline transport JWE"
         t_repl="X"
         [ "${t_tag:0:1}" = "X" ] && t_repl="Y"
