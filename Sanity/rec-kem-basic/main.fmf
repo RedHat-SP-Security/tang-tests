@@ -1,0 +1,34 @@
+summary: Basic operation of the hybrid /rec-kem recovery endpoint
+description: |
+    Verify the basic operation of the ML-KEM recovery endpoint
+    /rec-kem/<thumbprint> on a PQC-capable tang: the client encapsulates
+    to the ML-KEM-768 public key advertised
+    through /adv-kem, wraps the stored-key ciphertext, its ephemeral
+    KEM public key and the ek_digest proof of knowledge in a transport
+    JWE, and tang answers with the stored key encrypted under the
+    return-channel shared secret. The test verifies that the request
+    succeeds with HTTP 200, that the response JWE decrypts to exactly
+    the client-side encapsulation shared secret, and that the stored
+    secret is distinct from both transport-layer secrets.
+contact: Adam Prikryl <aprikryl@redhat.com>
+component:
+  - tang
+test: ./runtest.sh
+require:
+  - tang
+  - curl
+  - jose
+  - jq
+duration: 10m
+enabled: true
+tag:
+  - pqc
+  - hybrid
+  - pending-protocol
+  - Tier2
+tier: '2'
+adjust:
+  - enabled: false
+    when: distro < rhel-10.4 or distro < fedora-46
+    continue: false
+id: 5302372d-c341-475f-b115-3a35868f851c
