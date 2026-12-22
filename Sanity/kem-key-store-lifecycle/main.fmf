@@ -1,0 +1,42 @@
+summary: ML-KEM key store lifecycle, rotation to shredding
+description: |
+    Verify the full lifecycle of the ML-KEM key in the key store of a
+    PQC-capable tang: generation (the JWK declares kty AKP, alg
+    ML-KEM-768 and the deriveKey permission, decodes to the 1184-byte
+    FIPS 203 encapsulation key, is named after its S256 thumbprint, is
+    owned tang:tang with mode 0440 and is advertised through /adv-kem
+    only), rotation (tangd-rotate-keys archives the old key hidden on
+    disk and advertises a new one with the same on-disk layout, while
+    the KEM advertisement stays co-signed by the retained pre-rotation
+    signer and a binding frozen before the rotation still recovers
+    through /rec-kem), revocation (the
+    documented manual removal of the archived key: /rec-kem and
+    /adv-kem for its thumbprint answer 404, and a fresh binding
+    against the advertised key still recovers) and shredding (the
+    revoked material is destroyed, the key store is swept by
+    thumbprint so no copy of the key survives under any name, and no
+    recovery is possible, with bindings against the active key
+    unaffected).
+contact: Patrik Končitý <pkoncity@redhat.com>
+component:
+  - tang
+test: ./runtest.sh
+require:
+  - tang
+  - curl
+  - jose
+  - jq
+  - coreutils
+duration: 10m
+enabled: true
+tag:
+  - pqc
+  - hybrid
+  - key-lifecycle
+  - Tier2
+tier: '2'
+adjust:
+  - enabled: false
+    when: distro < rhel-10.4 or distro < fedora-46
+    continue: false
+id: fda61d71-e094-48f6-a1c1-6d22a603581d

@@ -107,3 +107,40 @@ rec_kem_build_baseline() {
         || return 1
     rlRun "printf '{\"clevis_encrypted_blob\":\"%s\",\"clevis_transport_ct\":\"%s\"}' \"\$(cat req-valid.json.blob)\" \"\$clevis_transport_ct\" > req-valid.json" 0 "Assemble the baseline request body"
 }
+
+# POSTs the stored request file ($1) to /rec-kem/$2; leaves the status
+# code in rec_kem_code and the body in rec-kem-resp.json.
+rec_kem_post() {
+    local req="$1" kid="$2" label="$3"
+    rlRun "rec_kem_code=\$(curl -sS --max-time 30 -o rec-kem-resp.json -w '%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary @\"${req}\" \"http://localhost/rec-kem/${kid}\")" 0 "POST ${label} to /rec-kem"
+}
+
+# Full recovery round trip: POSTs the stored request ($1) to
+# /rec-kem/$2, asserts HTTP 200, decrypts the response with the client
+# ephemeral private key ($3) and verifies the recovered secret matches
+# the encapsulation secret ($4). Writes rec-kem-resp.json,
+# tang-transport-key.jwk, resp-jwe.json and recovered-enc-key.jwk into
+# the current directory.
+rec_kem_roundtrip() {
+    local req="$1" kid="$2" priv="$3" expected="$4" label="$5"
+    local tang_transport_ct tang_encrypted_key
+    local resp_prot resp_ekey resp_iv resp_ct resp_tag
+
+    rec_kem_post "${req}" "${kid}" "${label}"
+    rlAssertEquals "${label}: the recovery request succeeds with HTTP 200" "${rec_kem_code}" "200"
+    # Nothing to decrypt without a 200; the failure is recorded already.
+    [ "${rec_kem_code}" = "200" ] || return 0
+
+    rlRun "jq -e '.tang_transport_ct and .tang_encrypted_key' rec-kem-resp.json" 0 "${label}: the response carries both envelope members"
+    tang_transport_ct="$(jq -r .tang_transport_ct rec-kem-resp.json)"
+    tang_encrypted_key="$(jq -r .tang_encrypted_key rec-kem-resp.json)"
+
+    rlRun "jose jwk decap -i \"${priv}\" -c \"\$tang_transport_ct\" > tang-transport-key.jwk" 0 "${label}: decapsulate the return-channel shared secret"
+
+    IFS='.' read -r resp_prot resp_ekey resp_iv resp_ct resp_tag <<< "${tang_encrypted_key}"
+    rlRun "printf '{\"protected\":\"%s\",\"encrypted_key\":\"%s\",\"iv\":\"%s\",\"ciphertext\":\"%s\",\"tag\":\"%s\"}' \"\$resp_prot\" \"\$resp_ekey\" \"\$resp_iv\" \"\$resp_ct\" \"\$resp_tag\" > resp-jwe.json" 0 "${label}: rebuild the response JWE in general format"
+    rlRun "jose jwe dec -i resp-jwe.json -k tang-transport-key.jwk > recovered-enc-key.jwk" 0 "${label}: decrypt the returned stored key"
+
+    rlAssertEquals "${label}: the recovered stored key matches the encapsulation secret" \
+        "$(jq -r .k recovered-enc-key.jwk)" "$(jq -r .k "${expected}")"
+}
