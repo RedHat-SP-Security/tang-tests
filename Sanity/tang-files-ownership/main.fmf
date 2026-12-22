@@ -1,6 +1,6 @@
 summary: verify correct file ownership
 description: verifies if important tang files have correct ownership
-contact: Patrik Koncity <pkoncity@redhat.com>
+contact: Patrik Končitý <pkoncity@redhat.com>
 component:
   - tang
 test: ./runtest.sh
