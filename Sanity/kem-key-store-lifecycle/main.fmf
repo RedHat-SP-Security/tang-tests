@@ -17,7 +17,7 @@ description: |
     thumbprint so no copy of the key survives under any name, and no
     recovery is possible, with bindings against the active key
     unaffected).
-contact: Patrik Koncity <pkoncity@redhat.com>
+contact: Patrik Končitý <pkoncity@redhat.com>
 component:
   - tang
 test: ./runtest.sh
