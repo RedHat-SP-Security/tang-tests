@@ -6,13 +6,17 @@ description: |
     FIPS 203 encapsulation key, is named after its S256 thumbprint, is
     owned tang:tang with mode 0440 and is advertised through /adv-kem
     only), rotation (tangd-rotate-keys archives the old key hidden on
-    disk and advertises a new one, while a binding frozen before the
-    rotation still recovers through /rec-kem), revocation (the
+    disk and advertises a new one with the same on-disk layout, while
+    the KEM advertisement stays co-signed by the retained pre-rotation
+    signer and a binding frozen before the rotation still recovers
+    through /rec-kem), revocation (the
     documented manual removal of the archived key: /rec-kem and
     /adv-kem for its thumbprint answer 404, and a fresh binding
     against the advertised key still recovers) and shredding (the
-    revoked material is destroyed and no recovery is possible, with
-    bindings against the active key unaffected).
+    revoked material is destroyed, the key store is swept by
+    thumbprint so no copy of the key survives under any name, and no
+    recovery is possible, with bindings against the active key
+    unaffected).
 contact: Patrik Koncity <pkoncity@redhat.com>
 component:
   - tang
@@ -29,7 +33,6 @@ tag:
   - pqc
   - hybrid
   - key-lifecycle
-  - pending-protocol
   - Tier2
 tier: '2'
 adjust:

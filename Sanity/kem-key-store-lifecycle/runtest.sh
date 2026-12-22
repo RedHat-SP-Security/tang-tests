@@ -53,6 +53,47 @@ assert_rec_kem_rejected() {
     rlAssertEquals "${label}: the request is rejected with HTTP 404" "${rec_kem_code}" "404"
 }
 
+# Asserts the on-disk properties of the advertised ML-KEM key ($1 = its S256
+# thumbprint): the file exists in the key store, is named after the
+# thumbprint, declares ML-KEM-768 with the deriveKey permission, carries the
+# 1184-byte encapsulation key together with the private member, and keeps
+# the tang:tang ownership with mode 0440. Called both for the bootstrapped
+# key and for the key tangd-rotate-keys creates: the daemon healing path and
+# the rotation script are separate code paths that must agree on the layout.
+assert_kem_key_file() {
+    local kid="$1"
+    local kem_file=""
+    local _jwk
+
+    # tang bootstraps several ML-KEM variants; pick the advertised key.
+    for _jwk in /var/db/tang/*.jwk; do
+        [ -e "${_jwk}" ] || continue
+        if [ "$(jose fmt -j "${_jwk}" -Og kty -u- 2>/dev/null)" = "AKP" ] \
+            && [ "$(jose jwk thp -i "${_jwk}" -a S256 2>/dev/null)" = "${kid}" ]; then
+            kem_file="${_jwk}"
+            break
+        fi
+    done
+    if [ -n "${kem_file}" ]; then
+        rlPass "The advertised ML-KEM key file exists on disk"
+    else
+        abort_test "the advertised ML-KEM key file was not found in /var/db/tang"
+    fi
+
+    rlAssertEquals "The file name is the S256 thumbprint of the key" \
+        "$(basename "${kem_file}" .jwk)" "${kid}"
+    rlAssertEquals "The key declares the ML-KEM-768 algorithm" \
+        "$(jose fmt -j "${kem_file}" -Og alg -u-)" "${KEM_ALG}"
+    rlRun "jose jwk use -i \"${kem_file}\" -r -u deriveKey -o /dev/null" 0 "The key is permitted for deriveKey"
+    rlAssertEquals "The encapsulation key has the ML-KEM-768 size" \
+        "$(jq -j .pub "${kem_file}" | jose b64 dec -i- | wc -c)" "${KEM_PUB_BYTES}"
+    rlRun "jq -e '.pub and .priv' \"${kem_file}\"" 0 "The key file carries both public and private members"
+    rlAssertEquals "The key file is owned by tang:tang" \
+        "$(stat -c '%U:%G' "${kem_file}")" "tang:tang"
+    rlAssertEquals "The key file is group-readable only (0440)" \
+        "$(stat -c '%a' "${kem_file}")" "440"
+}
+
 rlJournalStart
     rlPhaseStartSetup
         rlAssertRpm --all || rlDie "cannot continue"
@@ -79,34 +120,7 @@ rlJournalStart
 
         rlRun "jq -e 'any(.keys[]?; .kty == \"AKP\") | not' adv-payload.json" 0 "No AKP key leaks into the classic advertisement"
 
-        # tang bootstraps several ML-KEM variants; pick the advertised key.
-        kem_file=""
-        for _jwk in /var/db/tang/*.jwk; do
-            [ -e "${_jwk}" ] || continue
-            if [ "$(jose fmt -j "${_jwk}" -Og kty -u- 2>/dev/null)" = "AKP" ] \
-                && [ "$(jose jwk thp -i "${_jwk}" -a S256 2>/dev/null)" = "${kem_kid}" ]; then
-                kem_file="${_jwk}"
-                break
-            fi
-        done
-        if [ -n "${kem_file}" ]; then
-            rlPass "The advertised ML-KEM key file exists on disk"
-        else
-            abort_test "the advertised ML-KEM key file was not found in /var/db/tang"
-        fi
-
-        rlAssertEquals "The file name is the S256 thumbprint of the key" \
-            "$(basename "${kem_file}" .jwk)" "${kem_kid}"
-        rlAssertEquals "The key declares the ML-KEM-768 algorithm" \
-            "$(jose fmt -j "${kem_file}" -Og alg -u-)" "${KEM_ALG}"
-        rlRun "jose jwk use -i \"${kem_file}\" -r -u deriveKey -o /dev/null" 0 "The key is permitted for deriveKey"
-        rlAssertEquals "The encapsulation key has the ML-KEM-768 size" \
-            "$(jq -j .pub "${kem_file}" | jose b64 dec -i- | wc -c)" "${KEM_PUB_BYTES}"
-        rlRun "jq -e '.pub and .priv' \"${kem_file}\"" 0 "The key file carries both public and private members"
-        rlAssertEquals "The key file is owned by tang:tang" \
-            "$(stat -c '%U:%G' "${kem_file}")" "tang:tang"
-        rlAssertEquals "The key file is group-readable only (0440)" \
-            "$(stat -c '%a' "${kem_file}")" "440"
+        assert_kem_key_file "${kem_kid}"
     rlPhaseEnd
 
     rlPhaseStartTest "Key rotation preserves existing bindings"
@@ -117,6 +131,7 @@ rlJournalStart
         rlRun "cp req-valid.json old-req.json" 0 "Keep the pre-rotation request"
         rlRun "cp clevis-kem-priv.jwk old-clevis-kem-priv.jwk" 0 "Keep the pre-rotation client ephemeral key"
         rlRun "cp enc_key.jwk old-enc-key.jwk" 0 "Keep the pre-rotation encapsulation secret"
+        rlRun "cp sig.pub.jwk old-sig.pub.jwk" 0 "Keep the pre-rotation signing key"
 
         rec_kem_roundtrip old-req.json "${old_kem_kid}" old-clevis-kem-priv.jwk old-enc-key.jwk "The pre-rotation binding"
 
@@ -132,6 +147,14 @@ rlJournalStart
 
         rec_kem_identify_keys
         rlAssertNotEquals "A new ML-KEM key is advertised after the rotation" "${kem_kid}" "${old_kem_kid}"
+
+        # tang 17 retains the pre-rotation signer and co-signs /adv-kem with
+        # it, keeping the advertisement verifiable for bindings created
+        # before the rotation. identify_keys verifies only the new signer.
+        rlRun "jose jws ver -i adv-kem.jws -k old-sig.pub.jwk" 0 \
+            "The post-rotation KEM advertisement is still signed by the retained pre-rotation signer"
+
+        assert_kem_key_file "${kem_kid}"
 
         rec_kem_roundtrip old-req.json "${old_kem_kid}" old-clevis-kem-priv.jwk old-enc-key.jwk "The pre-rotation binding after the rotation"
     rlPhaseEnd
@@ -157,7 +180,12 @@ rlJournalStart
     rlPhaseStartTest "Key shredding"
         rlRun "shred -u \"/var/db/tang/quarantine/.${old_kem_kid}.jwk\"" 0 "Shred the revoked key material"
         rlRun "test ! -e \"/var/db/tang/quarantine/.${old_kem_kid}.jwk\"" 0 "The shredded material is gone"
-        rlRun "test ! -e \"/var/db/tang/.${old_kem_kid}.jwk\"" 0 "No archived key is left in the key store"
+        # Sweep the key store by thumbprint, not by name: no copy of the
+        # revoked key may survive under any file name.
+        for _jwk in /var/db/tang/*.jwk /var/db/tang/.*.jwk; do
+            [ -e "${_jwk}" ] || continue
+            [ "$(jose jwk thp -i "${_jwk}" -a S256 2>/dev/null)" != "${old_kem_kid}" ] || rlFail "Key material for ${old_kem_kid} is still present in the key store (${_jwk})"
+        done
 
         assert_rec_kem_rejected old-req.json "${old_kem_kid}" "The shredded-key recovery request"
 
